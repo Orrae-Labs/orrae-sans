@@ -26,7 +26,7 @@ platforms:
 - SIL OFL 1.1 in `OFL.txt` and matching name-table metadata;
 - no Reserved Font Name;
 - editable UFO source plus a `gftools builder` configuration;
-- version 1.000 naming, canonical family/style/PostScript names, and Regular
+- version 1.100 naming, canonical family/style/PostScript names, and Regular
   style linking;
 - GF Latin Core coverage, including spacing and combining marks;
 - `mark`/`mkmk`, GDEF, kerning, and a named `ss01` alternate;

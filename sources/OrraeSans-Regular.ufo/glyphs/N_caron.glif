@@ -3,10 +3,10 @@
   <advance width="996"/>
   <unicode hex="0147"/>
   <unicode hex="0148"/>
-  <anchor x="498.0" y="890" name="top"/>
-  <anchor x="498.0" y="0" name="bottom"/>
+  <anchor x="498" y="890" name="top"/>
+  <anchor x="498" y="0" name="bottom"/>
   <outline>
     <component base="N"/>
-    <component base="caroncomb" xOffset="498.0"/>
+    <component base="caroncomb" xOffset="498"/>
   </outline>
 </glyph>

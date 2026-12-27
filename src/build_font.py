@@ -13,6 +13,8 @@ import unicodedata
 from pathlib import Path
 
 from fontTools.agl import UV2AGL
+from fontTools.pens.recordingPen import RecordingPen
+from fontTools.pens.roundingPen import RoundingPen
 from fontTools.pens.transformPen import TransformPen
 from ufoLib2 import Font
 from ufoLib2.objects import Anchor, Component
@@ -25,8 +27,9 @@ CAP = 700
 STROKE = 112
 THIN = 62
 ROUND = 250
+FIGURE = 760
 VERSION_MAJOR = 1
-VERSION_MINOR = 0
+VERSION_MINOR = 100
 FAMILY = "Orrae Sans"
 STYLE = "Regular"
 PS_NAME = "OrraeSans-Regular"
@@ -138,6 +141,124 @@ def clipped_stroke_outline(x0, y0, x1, y1, width, max_y):
     # Sutherland-Hodgman preserves the original polygon direction. Reverse it
     # so the outline splices into the bowl from the top-right attachment.
     return list(reversed(clipped))
+
+def half_cut(run, rise, width=STROKE):
+    """Half the length of a level cut across a stroke that runs along (run, rise)."""
+    return width / 2 * math.hypot(run, rise) / abs(rise)
+
+
+def fit_cut(span, rise, width=STROKE, cuts=2):
+    """Half the level cut of a stroke that has to fit a horizontal span.
+
+    The span holds the centre line's run and `cuts` half cuts: 2 when both of the
+    stroke's ends lie inside the span, 1 when the span ends on one end's centre.
+    """
+    half = width / 2
+    for _ in range(80):
+        half = half_cut(span - cuts * half, rise, width)
+    return half
+
+
+def flat_stroke(pen, xa, ya, xb, yb, width=STROKE):
+    """A straight stroke with both ends cut level, centred on (xa, ya) and (xb, yb).
+
+    Every diagonal in the face ends this way, so it stands on the baseline and
+    stops at the cap height like the stems beside it.
+    """
+    if ya > yb:
+        xa, ya, xb, yb = xb, yb, xa, ya
+    half = half_cut(xb - xa, yb - ya, width)
+    contour(pen, [(xa - half, ya), (xa + half, ya), (xb + half, yb), (xb - half, yb)])
+    return half
+
+
+def path_stroke(pen, points, radii=None, width=STROKE, end_y=None):
+    """Stroke a centre line of straight runs as one outline, drawn counterclockwise.
+
+    radii gives the centre line's radius at each inner point; 0 is a sharp corner.
+    Both ends are cut square, or the last one level at end_y.
+    """
+    count = len(points)
+    radii = radii or [0] * (count - 2)
+    half = width / 2
+    dirs = []
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        length = math.hypot(x1 - x0, y1 - y0)
+        dirs.append(((x1 - x0) / length, (y1 - y0) / length))
+
+    sides = {}
+    for side in (1, -1):  # 1 is the left of the direction of travel
+        out = []
+        ux, uy = dirs[0]
+        out.append(("L", (points[0][0] - uy * half * side, points[0][1] + ux * half * side)))
+        for index in range(1, count - 1):
+            px, py = points[index]
+            ux, uy = dirs[index - 1]
+            vx, vy = dirs[index]
+            cross = ux * vy - uy * vx
+            dot = ux * vx + uy * vy
+            rho = radii[index - 1]
+            if rho == 0 or abs(cross) < 1e-9:
+                scale = half * side / (1 + dot)
+                out.append(("L", (px + (-uy - vy) * scale, py + (ux + vx) * scale)))
+                continue
+            turn = 1 if cross > 0 else -1
+            theta = math.atan2(abs(cross), dot)
+            tangent = rho * math.tan(theta / 2)
+            tx, ty = px - ux * tangent, py - uy * tangent
+            cx, cy = tx - uy * rho * turn, ty + ux * rho * turn
+            radius = rho - half * side * turn
+            if radius < 1e-6:
+                out.append(("L", (cx, cy)))
+                continue
+            start = math.atan2(ty - cy, tx - cx)
+            sweep = theta * turn
+            steps = max(1, math.ceil(theta / (math.pi / 2) - 1e-9))
+            out.append(("L", (cx + radius * math.cos(start), cy + radius * math.sin(start))))
+            for step in range(steps):
+                a0 = start + sweep * step / steps
+                a1 = start + sweep * (step + 1) / steps
+                k = 4 / 3 * math.tan((a1 - a0) / 4) * radius
+                p0 = (cx + radius * math.cos(a0), cy + radius * math.sin(a0))
+                p3 = (cx + radius * math.cos(a1), cy + radius * math.sin(a1))
+                out.append((
+                    "C",
+                    (p0[0] - k * math.sin(a0), p0[1] + k * math.cos(a0)),
+                    (p3[0] + k * math.sin(a1), p3[1] - k * math.cos(a1)),
+                    p3,
+                ))
+        ux, uy = dirs[-1]
+        last = (points[-1][0] - uy * half * side, points[-1][1] + ux * half * side)
+        if end_y is not None:
+            reach = (end_y - last[1]) / uy
+            last = (last[0] + ux * reach, end_y)
+        out.append(("L", last))
+        sides[side] = out
+
+    def near(a, b):
+        return abs(a[0] - b[0]) < 1e-6 and abs(a[1] - b[1]) < 1e-6
+
+    forward, back = sides[-1], sides[1]
+    here = forward[0][1]
+    pen.moveTo(here)
+    for segment in forward[1:]:
+        if segment[0] == "C":
+            pen.curveTo(segment[1], segment[2], segment[3])
+        elif not near(segment[1], here):
+            pen.lineTo(segment[1])
+        here = segment[-1]
+    if not near(back[-1][-1], here):
+        pen.lineTo(back[-1][-1])
+    here = back[-1][-1]
+    for index in range(len(back) - 1, 0, -1):
+        segment = back[index]
+        target = back[index - 1][-1]
+        if segment[0] == "C":
+            pen.curveTo(segment[2], segment[1], target)
+        elif not near(target, here):
+            pen.lineTo(target)
+        here = target
+    pen.closePath()
 
 
 def rounded_bar(pen, x0, y0, x1, y1, radius=None):
@@ -288,8 +409,20 @@ def draw_j(pen, width=650):
 
 def draw_k(pen, width=790):
     rect(pen, 0, 0, STROKE, CAP)
-    stroke_line(pen, STROKE * 0.65, 320, width - 28, CAP - 48, STROKE)
-    stroke_line(pen, STROKE * 0.70, 365, width - 15, 48, STROKE)
+    # The two arms are one chevron; its point is hidden in the stem.
+    tip = 20
+    cut = 2 * fit_cut(width - tip, CAP / 2)
+    contour(
+        pen,
+        [
+            (tip, CAP / 2),
+            (width - cut, 0),
+            (width, 0),
+            (tip + cut, CAP / 2),
+            (width, CAP),
+            (width - cut, CAP),
+        ],
+    )
 
 
 def draw_l(pen, width=640):
@@ -300,14 +433,29 @@ def draw_l(pen, width=640):
 def draw_m(pen, width=980):
     rect(pen, 0, 0, STROKE, CAP)
     rect(pen, width - STROKE, 0, width, CAP)
-    stroke_line(pen, STROKE * 0.62, CAP - 48, width / 2, 285, STROKE)
-    stroke_line(pen, width / 2, 285, width - STROKE * 0.62, CAP - 48, STROKE)
+    vertex = 230
+    half = fit_cut(width / 2, CAP - vertex, cuts=1)
+    cut = 2 * half
+    notch = CAP - (width / 2 - cut) / (width / 2 - half) * (CAP - vertex)
+    contour(
+        pen,
+        [
+            (0, CAP),
+            (width / 2 - half, vertex),
+            (width / 2 + half, vertex),
+            (width, CAP),
+            (width - cut, CAP),
+            (width / 2, notch),
+            (cut, CAP),
+        ],
+    )
 
 
 def draw_n(pen, width=820):
     rect(pen, 0, 0, STROKE, CAP)
     rect(pen, width - STROKE, 0, width, CAP)
-    stroke_line(pen, STROKE * 0.64, CAP - 48, width - STROKE * 0.64, 48, STROKE)
+    half = fit_cut(width, CAP)
+    flat_stroke(pen, half, CAP, width - half, 0)
 
 
 def draw_p(pen, width=820):
@@ -316,24 +464,37 @@ def draw_p(pen, width=820):
 
 def draw_q(pen, width=930):
     draw_o(pen, width)
-    stroke_line(pen, width * 0.58, 205, width + 35, -55, 82)
+    tail = 96
+    half = fit_cut(width * 0.40 + 30, 270, tail, cuts=1)
+    flat_stroke(pen, width * 0.60, 190, width + 30 - half, -80, tail)
 
 
 def draw_r(pen, width=820):
-    # Floating cap and half-height left stem.
-    leg_outline = clipped_stroke_outline(528, 350, 716, 45, STROKE, 294)
+    # Floating cap and half-height left stem. The leg stands level on the baseline.
+    run, rise = 188, 305
+    half = half_cut(run, rise)
+    foot = width - 6 - half
+    top = foot - 294 * run / rise
+    leg_outline = [(top + half, 294), (foot + half, 0), (foot - half, 0), (top - half, 294)]
     open_bowl(pen, width, include_stem=True, leg_outline=leg_outline)
 
 
-def draw_s(pen, width=760):
-    radius = STROKE / 2
-    rounded_bar(pen, 0, CAP - STROKE, width, CAP, radius)
-    rounded_bar(pen, 0, CAP / 2 - STROKE / 2, width, CAP / 2 + STROKE / 2, radius)
-    rounded_bar(pen, 0, 0, width, STROKE, radius)
-    # Vertical and horizontal capsules meet at common centre points, yielding
-    # proper round joins after deterministic overlap removal.
-    rounded_bar(pen, 0, CAP / 2 - STROKE / 2, STROKE, CAP, radius)
-    rounded_bar(pen, width - STROKE, 0, width, CAP / 2 + STROKE / 2, radius)
+def draw_s(pen, width=760, radius=124):
+    # Two of the P's bowls, one opening right and one opening left. The round
+    # turns are what tell it from the five, whose upper turns are square.
+    half = STROKE / 2
+    path_stroke(
+        pen,
+        [
+            (width, CAP - half),
+            (half, CAP - half),
+            (half, CAP / 2),
+            (width - half, CAP / 2),
+            (width - half, half),
+            (0, half),
+        ],
+        [radius] * 4,
+    )
 
 
 def draw_t(pen, width=780):
@@ -360,59 +521,68 @@ def draw_u(pen, width=820):
 
 
 def draw_v(pen, width=900):
-    contour(
-        pen,
-        [
-            (0, CAP),
-            (width / 2 - 64, 0),
-            (width / 2 + 64, 0),
-            (width, CAP),
-            (width - 128, CAP),
-            (width / 2, 150),
-            (128, CAP),
-        ],
-    )
+    foot = 64
+    half = half_cut(width / 2 - foot, CAP)
+    flat_stroke(pen, half, CAP, width / 2 - foot + half, 0)
+    flat_stroke(pen, width - half, CAP, width / 2 + foot - half, 0)
 
 
 def draw_w(pen, width=1160):
-    stroke_line(pen, 70, CAP - 48, width * 0.25, 48, STROKE)
-    stroke_line(pen, width * 0.25, 48, width * 0.5, 425, STROKE)
-    stroke_line(pen, width * 0.5, 425, width * 0.75, 48, STROKE)
-    stroke_line(pen, width * 0.75, 48, width - 70, CAP - 48, STROKE)
+    apex = 470
+    left, right = width * 0.27, width * 0.73
+    outer = fit_cut(left, CAP, cuts=1)
+    flat_stroke(pen, outer, CAP, left, 0)
+    flat_stroke(pen, left, 0, width / 2, apex)
+    flat_stroke(pen, width / 2, apex, right, 0)
+    flat_stroke(pen, right, 0, width - outer, CAP)
 
 
-def draw_x(pen, width=900):
-    stroke_line(pen, 70, CAP - 48, width - 70, 48, STROKE)
-    stroke_line(pen, width - 70, CAP - 48, 70, 48, STROKE)
+def draw_x(pen, width=860):
+    half = fit_cut(width, CAP)
+    flat_stroke(pen, half, CAP, width - half, 0)
+    flat_stroke(pen, width - half, CAP, half, 0)
 
 
-def draw_y(pen, width=900):
-    stroke_line(pen, 70, CAP - 48, width / 2, 330, STROKE)
-    stroke_line(pen, width - 70, CAP - 48, width / 2, 330, STROKE)
-    rect(pen, width / 2 - STROKE / 2, 0, width / 2 + STROKE / 2, 350)
+def draw_y(pen, width=860):
+    centre = width / 2
+    half = STROKE / 2
+    join = 300
+    run, rise = centre - half, CAP - join
+    cut = 2 * half_cut(run, rise)
+    notch = CAP - (centre - cut) * rise / run
+    contour(
+        pen,
+        [
+            (centre - half, 0),
+            (centre + half, 0),
+            (centre + half, join),
+            (width, CAP),
+            (width - cut, CAP),
+            (centre, notch),
+            (cut, CAP),
+            (0, CAP),
+            (centre - half, join),
+        ],
+    )
 
 
 def draw_z(pen, width=780):
     rect(pen, 0, CAP - STROKE, width, CAP)
-    stroke_line(pen, width - 70, CAP - 70, 70, 70, STROKE)
+    half = fit_cut(width, CAP)
+    flat_stroke(pen, half, 0, width - half, CAP)
     rect(pen, 0, 0, width, STROKE)
 
 
 def draw_a(pen, width=920):
-    contour(
-        pen,
-        [
-            (0, 0),
-            (142, 0),
-            (width / 2, 565),
-            (width - 142, 0),
-            (width, 0),
-            (width / 2 + 70, CAP),
-            (width / 2 - 70, CAP),
-        ],
-    )
-    # The crossbar is deliberately finer than the main structural stroke.
-    rect(pen, width * 0.28, 265, width * 0.72, 265 + THIN)
+    apex = 70
+    run = width / 2 - apex
+    half = half_cut(run, CAP)
+    flat_stroke(pen, half, 0, width / 2 - apex + half, CAP)
+    flat_stroke(pen, width - half, 0, width / 2 + apex - half, CAP)
+    # The crossbar has the weight of every other stroke.
+    bottom = 250
+    left = 2 * half + bottom * run / CAP - 15
+    rect(pen, left, bottom, width - left, bottom + STROKE)
 
 
 def draw_b(pen, width=760):
@@ -439,75 +609,110 @@ def draw_g(pen, width=820):
 
 
 def draw_zero(pen):
-    draw_o(pen, 790)
-    stroke_line(pen, 225, 95, 565, 605, 62)
+    draw_o(pen, FIGURE)
+    stroke_line(pen, 215, 95, 545, 605, 62)
 
 
 def draw_one(pen):
-    stroke_line(pen, 150, 560, 355, CAP, STROKE)
-    rect(pen, 300, 0, 412, CAP)
-    rect(pen, 100, 0, 610, STROKE)
+    centre = FIGURE / 2
+    half = STROKE / 2
+    rect(pen, centre - half, 0, centre + half, CAP)
+    flag = fit_cut(236, 180, cuts=1)
+    flat_stroke(pen, centre + half - 236, CAP - 180, centre + half - flag, CAP)
+    rect(pen, centre - 255, 0, centre + 255, STROKE)
 
 
 def draw_two(pen):
-    width = 720
-    rounded_bar(pen, 0, CAP - STROKE, width, CAP, STROKE / 2)
-    rounded_bar(pen, width - STROKE, 350, width, CAP, STROKE / 2)
-    stroke_line(pen, width - STROKE / 2, 390, STROKE / 2, STROKE / 2, STROKE)
+    width = FIGURE
+    half = STROKE / 2
+    knee = 410
+    foot = fit_cut(width - half, knee, cuts=1)
+    path_stroke(
+        pen,
+        [(0, CAP - half), (width - half, CAP - half), (width - half, knee), (foot, 0)],
+        [124, 90],
+        end_y=0,
+    )
     rect(pen, 0, 0, width, STROKE)
 
 
 def draw_three(pen):
-    width = 700
-    rounded_bar(pen, 0, CAP - STROKE, width, CAP, STROKE / 2)
-    rounded_bar(pen, 80, 294, width, 406, STROKE / 2)
-    rounded_bar(pen, 0, 0, width, STROKE, STROKE / 2)
-    rounded_bar(pen, width - STROKE, CAP / 2, width, CAP, STROKE / 2)
-    rounded_bar(pen, width - STROKE, 0, width, CAP / 2, STROKE / 2)
+    width = FIGURE
+    half = STROKE / 2
+    path_stroke(
+        pen,
+        [(0, CAP - half), (width - half, CAP - half), (width - half, CAP / 2), (230, CAP / 2)],
+        [124, 124],
+    )
+    path_stroke(
+        pen,
+        [(230, CAP / 2), (width - half, CAP / 2), (width - half, half), (0, half)],
+        [124, 124],
+    )
 
 
 def draw_four(pen):
-    width = 760
-    stroke_line(pen, STROKE / 2, 260, 530, CAP, STROKE)
-    rect(pen, 0, 240, width, 352)
-    rect(pen, width - 180, 0, width - 68, CAP)
+    width = FIGURE
+    stem = width - 68
+    bar = 240
+    half = fit_cut(stem, CAP - bar)
+    flat_stroke(pen, half, bar, stem - half, CAP)
+    rect(pen, 0, bar, width, bar + STROKE)
+    rect(pen, stem - STROKE, 0, stem, CAP)
 
 
 def draw_five(pen):
-    width = 720
-    rounded_bar(pen, 0, CAP - STROKE, width, CAP, STROKE / 2)
-    rounded_bar(pen, 0, 294, width, 406, STROKE / 2)
-    rounded_bar(pen, 0, 0, width, STROKE, STROKE / 2)
-    rounded_bar(pen, 0, CAP / 2, STROKE, CAP, STROKE / 2)
-    rounded_bar(pen, width - STROKE, 0, width, CAP / 2, STROKE / 2)
+    width = FIGURE
+    half = STROKE / 2
+    path_stroke(
+        pen,
+        [
+            (width - 40, CAP - half),
+            (half, CAP - half),
+            (half, CAP / 2),
+            (width - half, CAP / 2),
+            (width - half, half),
+            (0, half),
+        ],
+        [0, 0, 124, 124],
+    )
 
 
 def draw_six(pen):
-    draw_c(pen, 760)
-    rounded_bar(pen, 0, 0, 760, STROKE, STROKE / 2)
-    rounded_bar(pen, 760 - STROKE, 0, 760, 390, STROKE / 2)
-    rounded_bar(pen, 0, 294, 760, 406, STROKE / 2)
+    width = FIGURE
+    half = STROKE / 2
+    path_stroke(
+        pen,
+        [
+            (width, CAP - half),
+            (half, CAP - half),
+            (half, half),
+            (width - half, half),
+            (width - half, CAP / 2),
+            (half, CAP / 2),
+        ],
+        [ROUND - half, ROUND - half, 124, 124],
+    )
 
 
 def draw_seven(pen):
-    width = 760
+    width = FIGURE
+    foot = 250
     rect(pen, 0, CAP - STROKE, width, CAP)
-    stroke_line(pen, width - STROKE / 2, CAP - STROKE / 2, 235, 0, STROKE)
+    half = fit_cut(width - foot, CAP, cuts=1)
+    flat_stroke(pen, foot, 0, width - half, CAP)
 
 
 def draw_eight(pen):
-    width = 760
+    width = FIGURE
     round_rect(pen, 0, 0, width, CAP, 175)
     round_rect(pen, STROKE, STROKE, width - STROKE, CAP / 2 - THIN / 2, 68, reverse=True)
     round_rect(pen, STROKE, CAP / 2 + THIN / 2, width - STROKE, CAP - STROKE, 68, reverse=True)
 
 
 def draw_nine(pen):
-    width = 760
-    round_rect(pen, 0, 294, width, CAP, 145)
-    round_rect(pen, STROKE, 406, width - STROKE, CAP - STROKE, 55, reverse=True)
-    rounded_bar(pen, width - STROKE, 0, width, CAP, STROKE / 2)
-    rounded_bar(pen, 0, 294, width, 406, STROKE / 2)
+    # The six, turned half way round.
+    draw_six(TransformPen(pen, (-1, 0, 0, -1, FIGURE, CAP)))
 
 
 LETTER_DRAWERS = {
@@ -556,15 +761,15 @@ LETTER_WIDTHS = {
     "N": 820,
     "O": 930,
     "P": 820,
-    "Q": 965,
+    "Q": 930,
     "R": 820,
     "S": 760,
     "T": 780,
     "U": 820,
     "V": 900,
     "W": 1160,
-    "X": 900,
-    "Y": 900,
+    "X": 860,
+    "Y": 860,
     "Z": 780,
 }
 
@@ -581,7 +786,8 @@ DIGIT_DRAWERS = {
     "nine": draw_nine,
 }
 
-DIGIT_WIDTHS = {name: 790 if name in {"zero", "six", "eight", "nine"} else 760 for name in DIGIT_DRAWERS}
+# Every figure is drawn in the same box, so columns of figures line up.
+DIGIT_WIDTHS = {name: FIGURE for name in DIGIT_DRAWERS}
 
 
 def draw_quote(pen, double=False, low=False):
@@ -603,10 +809,10 @@ def draw_bracket(pen, right=False):
 
 def draw_brace(pen, right=False):
     target = TransformPen(pen, (-1, 0, 0, 1, 300, 0)) if right else pen
-    rounded_bar(target, 0, CAP - 70, 170, CAP, 35)
-    rounded_bar(target, 0, 0, 170, 70, 35)
-    rounded_bar(target, 100, 315, 230, 385, 35)
-    rect(target, 0, 70, 70, 630)
+    rect(target, 80, 0, 150, CAP)
+    rect(target, 80, CAP - 70, 300, CAP)
+    rect(target, 80, 0, 300, 70)
+    rect(target, 0, 315, 150, 385)
 
 
 def draw_chevron(pen, right=False, double=False):
@@ -640,11 +846,20 @@ def draw_percent(pen):
 
 
 def draw_ampersand(pen):
-    round_rect(pen, 80, 270, 570, CAP, 150)
-    round_rect(pen, 180, 375, 470, 595, 55, reverse=True)
-    round_rect(pen, 0, 0, 670, 420, 150)
-    round_rect(pen, 115, 105, 515, 310, 55, reverse=True)
-    stroke_line(pen, 390, 255, 720, -10, 92)
+    # The "et" form: a round E with a short upright through the end of its bar.
+    half = STROKE / 2
+    path_stroke(
+        pen,
+        [(520, CAP - half), (90 + half, CAP - half), (90 + half, CAP / 2), (420, CAP / 2)],
+        [124, 124],
+    )
+    path_stroke(
+        pen,
+        [(420, CAP / 2), (half, CAP / 2), (half, half), (604, half)],
+        [124, 124],
+    )
+    rect(pen, 300, CAP / 2 - half, 720, CAP / 2 + half)
+    rect(pen, 548, 0, 660, 470)
 
 
 def draw_at(pen):
@@ -668,12 +883,12 @@ def draw_asterisk(pen):
 
 
 def draw_currency(pen, kind):
-    if kind in {"cent", "dollar"}:
+    if kind == "dollar":
+        draw_s(pen, 620)
+        rect(pen, 281, -80, 339, 780)
+    elif kind == "cent":
         draw_c(pen, 620)
-        stroke_line(pen, 335, -80, 335, 780, 58)
-        if kind == "dollar":
-            rect(pen, 275, 0, 620, STROKE)
-            rect(pen, 0, CAP - STROKE, 355, CAP)
+        rect(pen, 306, -80, 364, 780)
     elif kind == "pound":
         rounded_bar(pen, 115, 0, 700, STROKE, 45)
         rounded_bar(pen, 95, 285, 585, 385, 45)
@@ -726,10 +941,12 @@ def draw_divide(pen):
 
 def draw_question(pen, inverted=False):
     target = TransformPen(pen, (1, 0, 0, -1 if inverted else 1, 0, CAP if inverted else 0))
-    rounded_bar(target, 0, CAP - STROKE, 510, CAP, STROKE / 2)
-    rounded_bar(target, 398, 380, 510, CAP, STROKE / 2)
-    stroke_line(target, 454, 410, 250, 255, 86)
-    rect(target, 205, 180, 317, 290)
+    half = STROKE / 2
+    path_stroke(
+        target,
+        [(0, CAP - half), (510 - half, CAP - half), (510 - half, CAP / 2), (261, CAP / 2), (261, 180)],
+        [124, 124, half],
+    )
     round_rect(target, 205, 0, 317, STROKE, 28)
 
 
@@ -888,6 +1105,117 @@ def punctuation():
         "question": (lambda p: (rounded_bar(p, 0, CAP - STROKE, 510, CAP, STROKE / 2), rounded_bar(p, 398, 380, 510, CAP, STROKE / 2), stroke_line(p, 454, 410, 250, 255, 86), rect(p, 205, 180, 317, 290), round_rect(p, 205, 0, 317, STROKE, 28)), 510),
     }
 
+# Spacing. A straight stem has SIDE on each side. A side that is round, slanted or
+# open gets less, by how much white it already holds within DEPTH of its edge.
+SIDE = 88
+DEPTH = 100
+EASE = 0.8
+MIN_SIDE = 24
+ROWS = [13 + 26 * index for index in range(27)]
+
+# Kerning. Pairs are measured as drawn: the white between two glyphs, row by row,
+# counted no deeper than GAP_CAP, is brought toward the white between two stems,
+# and never closer than MIN_GAP at the nearest point. Only sides that slant or
+# overhang are kerned; a counter that opens sideways (C, E, G) is the glyph's own
+# white, and the side bearing has already answered for it.
+GAP_CAP = 300
+MIN_GAP = 90
+KERN_EASE = 0.8
+KERN_LIMITS = (-260, 40)
+KERN_DROP = 14
+KERN_STEP = 2
+OPEN_RIGHT = set("AFKLPRTVWXYZ")
+OPEN_LEFT = set("AJTVWXYZ")
+# A pair with a straight stem on either facing side keeps its side bearings.
+STEM_RIGHT = set("HIJMNU")
+STEM_LEFT = set("BDEFHIKLMNPRU")
+# E, F, P and R have a stem on the left that stops short of the floating cap. The
+# gap above it is small and is theirs, so it takes only a little off the bearing.
+SHORT_STEM_LEFT = {"E": 80, "F": 80, "P": 80, "R": 80, "Thorn": 80}
+MARK_KERN = ("period", "comma", "hyphen", "endash", "emdash", "colon", "semicolon",
+             "quotesingle", "quotedbl", "quoteleft", "quoteright", "quotedblleft", "quotedblright")
+MARK_LIMITS = (-160, 40)
+
+
+def profile(draw, width):
+    """Per row, the white from the glyph's left and right box edges to its ink."""
+    recording = RecordingPen()
+    draw(recording)
+    edges = []
+    start = here = None
+    for operator, operands in recording.value:
+        if operator == "moveTo":
+            start = here = operands[0]
+        elif operator == "lineTo":
+            edges.append((here, operands[0]))
+            here = operands[0]
+        elif operator == "curveTo":
+            p0, (p1, p2, p3) = here, operands
+            previous = p0
+            for step in range(1, 13):
+                t = step / 12
+                a, b, c, d = (1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t * t * (1 - t), t ** 3
+                point = (
+                    a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+                    a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+                )
+                edges.append((previous, point))
+                previous = point
+            here = p3
+        elif operator in {"closePath", "endPath"}:
+            if here != start:
+                edges.append((here, start))
+    left, right = [], []
+    for row in ROWS:
+        crossings = [
+            x0 + (row - y0) * (x1 - x0) / (y1 - y0)
+            for (x0, y0), (x1, y1) in edges
+            if (y0 <= row < y1) or (y1 <= row < y0)
+        ]
+        left.append(min(crossings) if crossings else None)
+        right.append(width - max(crossings) if crossings else None)
+    return left, right
+
+
+def bearing(white):
+    held = sum(DEPTH if value is None else min(DEPTH, value) for value in white) / len(white)
+    return max(MIN_SIDE, 2 * round((SIDE - EASE * held) / 2))
+
+
+def kern_between(right_white, left_white, limits=KERN_LIMITS):
+    """The kern for a pair, from the left glyph's right side and the right glyph's left side.
+
+    Both lists already include the side bearings.
+    """
+    gaps = [
+        None if a is None or b is None else a + b
+        for a, b in zip(right_white, left_white)
+    ]
+    real = [gap for gap in gaps if gap is not None]
+    if not real:
+        return 0
+
+    def white(kern):
+        return sum(GAP_CAP if gap is None else min(GAP_CAP, gap + kern) for gap in gaps) / len(gaps)
+
+    low, high = -700.0, 300.0
+    if white(low) >= 2 * SIDE:
+        kern = low
+    elif white(high) <= 2 * SIDE:
+        kern = high
+    else:
+        for _ in range(40):
+            middle = (low + high) / 2
+            if white(middle) < 2 * SIDE:
+                low = middle
+            else:
+                high = middle
+        kern = (low + high) / 2
+    kern = max(kern, MIN_GAP - min(real))
+    kern = max(limits[0], min(limits[1], kern * KERN_EASE))
+    kern = KERN_STEP * round(kern / KERN_STEP)
+    return 0 if abs(kern) < KERN_DROP else kern
+
 
 def glyph_name(cp):
     return UV2AGL.get(cp) or f"uni{cp:04X}"
@@ -897,25 +1225,31 @@ def add_anchor(glyph, name, x, y):
     glyph.anchors.append(Anchor(x=x, y=y, name=name))
 
 
-def add_outline(font, name, unicodes, draw, design_width, side=88, anchors=False):
+def add_outline(font, name, unicodes, draw, design_width, side=SIDE, anchors=False):
+    """Add a drawn glyph. side is one bearing for both sides, or (left, right)."""
+    left, right = side if isinstance(side, tuple) else (side, side)
     glyph = font.newGlyph(name)
-    glyph.width = design_width + side * 2
+    glyph.width = round(design_width + left + right)
     glyph.unicodes = list(unicodes)
-    draw(TransformPen(glyph.getPen(), (1, 0, 0, 1, side, 0)))
+    # Whole units only: the outlines are then the same on every machine that
+    # builds them, and are what the compiled fonts hold anyway.
+    draw(TransformPen(RoundingPen(glyph.getPen()), (1, 0, 0, 1, left, 0)))
     if anchors:
-        add_anchor(glyph, "top", glyph.width / 2, CAP)
-        add_anchor(glyph, "bottom", glyph.width / 2, 0)
+        centre = round(left + design_width / 2)
+        add_anchor(glyph, "top", centre, CAP)
+        add_anchor(glyph, "bottom", centre, 0)
     return glyph
 
 
-def add_components(font, name, unicodes, width, components, top_y=CAP):
+def add_components(font, name, unicodes, width, components, top_y=CAP, centre=None):
     glyph = font.newGlyph(name)
     glyph.width = width
     glyph.unicodes = list(unicodes)
     for base, transform in components:
         glyph.components.append(Component(base, transformation=transform))
-    add_anchor(glyph, "top", width / 2, top_y)
-    add_anchor(glyph, "bottom", width / 2, 0)
+    centre = width / 2 if centre is None else centre
+    add_anchor(glyph, "top", centre, top_y)
+    add_anchor(glyph, "bottom", centre, 0)
     return glyph
 
 
@@ -1045,8 +1379,8 @@ def configure_info(font):
     info.openTypeNameManufacturerURL = "https://orrae.com"
     info.openTypeNameLicense = LICENSE
     info.openTypeNameLicenseURL = "https://openfontlicense.org"
-    info.openTypeNameUniqueID = "1.000;NONE;OrraeSans-Regular"
-    info.openTypeNameVersion = "Version 1.000"
+    info.openTypeNameUniqueID = "1.100;NONE;OrraeSans-Regular"
+    info.openTypeNameVersion = "Version 1.100"
     info.openTypeOS2CodePageRanges = [0]
     # Bit 6 (Regular) is derived from styleMapStyleName by the compiler.
     info.openTypeOS2Selection = [7]
@@ -1074,7 +1408,16 @@ def configure_info(font):
 def build(output_path: Path):
     font = Font()
     configure_info(font)
-    side = 88
+    whites = {}
+
+    def spaced(name, unicodes, draw, width, **options):
+        left, right = profile(draw, width)
+        sides = (SHORT_STEM_LEFT.get(name) or bearing(left), bearing(right))
+        whites[name] = (
+            [None if value is None else value + sides[0] for value in left],
+            [None if value is None else value + sides[1] for value in right],
+        )
+        return add_outline(font, name, unicodes, draw, width, side=sides, **options)
 
     add_outline(font, ".notdef", [], draw_notdef, 720, side=30)
     for name, unicodes, width in (
@@ -1091,22 +1434,21 @@ def build(output_path: Path):
             extra.append(0x0131)
         if char == "J":
             extra.append(0x0237)
-        add_outline(
-            font,
-            char,
-            [ord(char), ord(char.lower()), *extra],
-            draw,
-            LETTER_WIDTHS[char],
-            anchors=True,
-        )
+        spaced(char, [ord(char), ord(char.lower()), *extra], draw, LETTER_WIDTHS[char], anchors=True)
 
-    add_outline(font, "A.label", [], lambda p: draw_a(p, 860), 860, anchors=True)
+    spaced("A.label", [], lambda p: draw_a(p, 860), 860, anchors=True)
 
     for value, name in enumerate(DIGIT_DRAWERS):
         add_outline(font, name, [ord(str(value))], DIGIT_DRAWERS[name], DIGIT_WIDTHS[name])
 
     for cp, (name, width, draw) in symbol_drawers().items():
-        add_outline(font, name, [cp], draw, width)
+        glyph = add_outline(font, name, [cp], draw, width)
+        if name in MARK_KERN:
+            left, right = profile(draw, width)
+            whites[name] = (
+                [None if value is None else value + SIDE for value in left],
+                [None if value is None else value + SIDE for value in right],
+            )
 
     add_outline(font, "uni25CC", [0x25CC], draw_dotted_circle, 600, anchors=True)
 
@@ -1147,7 +1489,7 @@ def build(output_path: Path):
     ]
     handled = set()
     for name, unicodes, draw, width in specials:
-        add_outline(font, name, unicodes, draw, width, anchors=True)
+        spaced(name, unicodes, draw, width, anchors=True)
         handled.update(unicodes)
 
     add_components(
@@ -1184,6 +1526,7 @@ def build(output_path: Path):
         preferred = next((cp for cp in unicodes if chr(cp).isupper()), unicodes[0])
         name = glyph_name(preferred)
         width = font[base].width
+        centre = next(anchor.x for anchor in font[base].anchors if anchor.name == "top")
         components = [(base, (1, 0, 0, 1, 0, 0))]
         top_count = 0
         bottom_count = 0
@@ -1197,7 +1540,7 @@ def build(output_path: Path):
             mark_name = COMBINING_MARK_NAMES[mark]
             if mark == 0x030C and base in {"D", "L", "T"}:
                 mark_name = "caron.alt"
-            components.append((mark_name, (1, 0, 0, 1, width / 2, y_offset)))
+            components.append((mark_name, (1, 0, 0, 1, centre, y_offset)))
         add_components(
             font,
             name,
@@ -1205,6 +1548,7 @@ def build(output_path: Path):
             width,
             components,
             top_y=CAP + top_count * 190,
+            centre=centre,
         )
         handled.update(unicodes)
 
@@ -1217,18 +1561,6 @@ def build(output_path: Path):
 languagesystem DFLT dflt;
 languagesystem latn dflt;
 
-feature kern {
-  pos O R 45;
-  pos R R 43;
-  pos R A -9;
-  pos A E 5;
-  pos L A 45;
-  pos L A.label 45;
-  pos A B -10;
-  pos A.label B 50;
-  pos B S 70;
-} kern;
-
 feature ss01 {
   featureNames {
     name "Narrow A";
@@ -1236,6 +1568,46 @@ feature ss01 {
   sub A by A.label;
 } ss01;
 """.strip() + "\n"
+
+    # Kerning groups: a glyph with marks kerns as its letter does, and the joined
+    # letters as the letter on each of their sides.
+    right_like = {letter: [letter] for letter in LETTER_DRAWERS}
+    left_like = {letter: [letter] for letter in LETTER_DRAWERS}
+    for glyph in font:
+        if glyph.components and glyph.components[0].baseGlyph in LETTER_DRAWERS and len(glyph.components) > 1:
+            right_like[glyph.components[0].baseGlyph].append(glyph.name)
+            left_like[glyph.components[0].baseGlyph].append(glyph.name)
+    for name, (left, right) in {
+        "A.label": ("A", "A"), "AE": ("A", "E"), "OE": ("O", "E"), "Eth": (None, "D"),
+        "Oslash": ("O", "O"), "Thorn": ("P", "P"), "germandbls": ("B", "B"),
+        "Hbar": ("H", "H"), "Lslash": ("L", "L"),
+    }.items():
+        if left:
+            left_like[left].append(name)
+        if right:
+            right_like[right].append(name)
+    for letter in LETTER_DRAWERS:
+        font.groups[f"public.kern1.{letter}"] = right_like[letter]
+        font.groups[f"public.kern2.{letter}"] = left_like[letter]
+
+    for first in LETTER_DRAWERS:
+        for second in LETTER_DRAWERS:
+            if first in STEM_RIGHT or second in STEM_LEFT:
+                continue
+            if first not in OPEN_RIGHT and second not in OPEN_LEFT:
+                continue
+            value = kern_between(whites[first][1], whites[second][0])
+            if value:
+                font.kerning[(f"public.kern1.{first}", f"public.kern2.{second}")] = value
+        for mark in MARK_KERN:
+            if first in OPEN_RIGHT:
+                value = kern_between(whites[first][1], whites[mark][0], MARK_LIMITS)
+                if value:
+                    font.kerning[(f"public.kern1.{first}", mark)] = value
+            if first in OPEN_LEFT:
+                value = kern_between(whites[mark][1], whites[first][0], MARK_LIMITS)
+                if value:
+                    font.kerning[(mark, f"public.kern2.{first}")] = value
 
     font.glyphOrder = [glyph.name for glyph in font]
     output_path.parent.mkdir(parents=True, exist_ok=True)

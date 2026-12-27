@@ -1,12 +1,12 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <glyph name="Emacron" format="2">
-  <advance width="921"/>
+  <advance width="861"/>
   <unicode hex="0112"/>
   <unicode hex="0113"/>
-  <anchor x="460.5" y="890" name="top"/>
-  <anchor x="460.5" y="0" name="bottom"/>
+  <anchor x="452" y="890" name="top"/>
+  <anchor x="452" y="0" name="bottom"/>
   <outline>
     <component base="E"/>
-    <component base="macroncomb" xOffset="460.5"/>
+    <component base="macroncomb" xOffset="452"/>
   </outline>
 </glyph>

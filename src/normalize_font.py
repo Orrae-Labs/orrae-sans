@@ -10,14 +10,15 @@ from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables.ttProgram import Program
 
 
-BUILD_TIMESTAMP = 3_870_547_200  # 2026-08-26 00:00:00 UTC, seconds since 1904.
+CREATED_TIMESTAMP = 3_870_547_200  # 2026-08-26 00:00:00 UTC, seconds since 1904.
+BUILD_TIMESTAMP = 3_881_174_400  # 2026-12-27 00:00:00 UTC, seconds since 1904.
 
 
 def normalize(path: Path):
     font = TTFont(path, recalcTimestamp=False)
     if "FFTM" in font:
         del font["FFTM"]
-    font["head"].created = BUILD_TIMESTAMP
+    font["head"].created = CREATED_TIMESTAMP
     font["head"].modified = BUILD_TIMESTAMP
     font["OS/2"].fsType = 0
 

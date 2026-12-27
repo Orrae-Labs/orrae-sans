@@ -51,9 +51,9 @@
     <key>openTypeNameManufacturerURL</key>
     <string>https://orrae.com</string>
     <key>openTypeNameUniqueID</key>
-    <string>1.000;NONE;OrraeSans-Regular</string>
+    <string>1.100;NONE;OrraeSans-Regular</string>
     <key>openTypeNameVersion</key>
-    <string>Version 1.000</string>
+    <string>Version 1.100</string>
     <key>openTypeOS2CodePageRanges</key>
     <array>
       <integer>0</integer>
@@ -110,7 +110,7 @@
     <key>versionMajor</key>
     <integer>1</integer>
     <key>versionMinor</key>
-    <integer>0</integer>
+    <integer>100</integer>
     <key>xHeight</key>
     <integer>700</integer>
   </dict>
